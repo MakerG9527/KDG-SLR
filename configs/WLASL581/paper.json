@@ -1,0 +1,32 @@
+{
+  "seed": 1024,
+  "clip": "ViT-B/16",
+  "encoder": "mamba",
+  "mamba": "state-spaces/mamba-130m-hf",
+  "random_init": true,
+  "max_tokens": 512,
+  "rank": 16,
+  "frame_chunk": 32,
+  "train_temporal_stage2": false,
+  "objective": "paired",
+  "field": "description",
+  "pattern": "img_{:05d}.jpg",
+  "index_bias": 1,
+  "batch": 128,
+  "workers": 2,
+  "lr": 0.0008,
+  "stages": [
+    [
+      "transfer",
+      500
+    ]
+  ],
+  "classes": 581,
+  "root": "data/WLASL581",
+  "output": "runs/WLASL581",
+  "labels": "lists/WLASL581/labels.csv",
+  "train": "lists/WLASL581/train.txt",
+  "val": "lists/WLASL581/val.txt",
+  "test": "lists/WLASL581/test.txt",
+  "reset_text": true
+}

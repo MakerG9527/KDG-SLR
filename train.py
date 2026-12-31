@@ -1,254 +1,164 @@
-import os
-import torch.nn as nn
-from datasets import Action_DATASETS
-from torch.utils.data import DataLoader
-from tqdm import tqdm
+"""Run from the project root. See README.md for file formats and assumptions."""
 import argparse
-import shutil
+import hashlib
+import json
+import math
 from pathlib import Path
-import yaml
-from dotmap import DotMap
-import pprint
-from modules.Visual_Prompt import visual_prompt
-from modules.Text_Prompt import *
-from test import validate
-from utils.Augmentation import *
-from utils.solver import _optimizer, _lr_scheduler
-from utils.tools import *
-from utils.saving import *
-import clip
+
 import torch
-import torch.nn.functional as F
-from modules.mamba import MambaTextEncoder
+from torch.utils.data import Dataset, DataLoader
+
+from kdg import KDG, objective
+from modules.Text_Prompt import encode_gallery
+from protocol import Counts, descriptions, indices, records
 
 
-def remove_dataparallel_prefix(state_dict):
-    new_state_dict = {}
-    for k, v in state_dict.items():
-        if k.startswith('module.'):
-            new_state_dict[k[7:]] = v
-        else:
-            new_state_dict[k] = v
-    return new_state_dict
+class Videos(Dataset):
+    def __init__(self, samples, config):
+        from torchvision.transforms import Compose, Normalize, ToTensor
+        self.samples = samples
+        self.pattern = config["pattern"]
+        self.bias = config["index_bias"]
+        self.transform = Compose([ToTensor(), Normalize(
+            (0.48145466, 0.4578275, 0.40821073),
+            (0.26862954, 0.26130258, 0.27577711))])
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        from PIL import Image
+        folder, length, y = self.samples[index]
+        frames = []
+        for i in indices(length):
+            with Image.open(folder / self.pattern.format(i+self.bias)) as im:
+                rgb = im.convert("RGB").resize((224, 224), Image.Resampling.BICUBIC)
+                frames.append(self.transform(rgb))
+        return torch.stack(frames), y
 
 
-class ImageCLIP(nn.Module):
-    def __init__(self, model):
-        super(ImageCLIP, self).__init__()
-        self.model = model
+@torch.no_grad()
+def evaluate(net, loader, bank, device):
+    net.eval()
+    ids, masks = bank
+    gallery = torch.cat([net(None, x.to(device), m.to(device))
+                         for x, m in zip(ids.split(64), masks.split(64))])
+    counts = Counts()
+    for frames, y in loader:
+        scores = net(frames.to(device)) @ gallery.T
+        top = scores.topk(min(5, len(gallery)), dim=1).indices
+        counts.update(top.tolist(), y.tolist())
+    return counts.report(len(loader.dataset))
 
-    def forward(self, image):
-        return self.model.encode_image(image)
 
-
-def main():
-    global args, best_prec1
-    global global_step
+def main(test=False):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config', '-cfg', default='')
-    parser.add_argument('--log_time', default='')
+    parser.add_argument("config")
+    parser.add_argument("--checkpoint", required=test)
     args = parser.parse_args()
-    with open(args.config, 'r') as f:
-        config = yaml.load(f, Loader=yaml.SafeLoader)
-    working_dir = os.path.join('./exp', config['network']['type'], config['network']['arch'], config['data']['dataset'],
-                               args.log_time)
-
-    print('-' * 80)
-    print(' ' * 20, "working dir: {}".format(working_dir))
-    print('-' * 80)
-
-    print('-' * 80)
-    print(' ' * 30, "Config")
-    pp = pprint.PrettyPrinter(indent=4)
-    pp.pprint(config)
-    print('-' * 80)
-
-    config = DotMap(config)
-
-    Path(working_dir).mkdir(parents=True, exist_ok=True)
-    shutil.copy(args.config, working_dir)
-    shutil.copy('train.py', working_dir)
-    shutil.copy('test.py', working_dir)
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    model, clip_state_dict = clip.load(config.network.arch, device=device, jit=False, tsm=config.network.tsm,
-                                       T=config.data.num_segments, dropout=config.network.drop_out,
-                                       emb_dropout=config.network.emb_dropout, pretrain=config.network.init,
-                                       joint=config.network.joint)
-
-    if config.pretrain:
-        if os.path.isfile(config.pretrain):
-            print(f"=> loading checkpoint '{config.pretrain}'")
-            # 使用 weights_only=True 提高安全性
-            checkpoint = torch.load(config.pretrain, map_location='cpu', weights_only=True)
-
-            model.load_state_dict(remove_dataparallel_prefix(checkpoint['model_state_dict']), strict=False)
-
-            fusion_model = visual_prompt(config.network.sim_header, clip_state_dict, config.data.num_segments)
-
-            fusion_model.load_state_dict(remove_dataparallel_prefix(checkpoint['fusion_model_state_dict']),
-                                         strict=False)
-
-            del checkpoint
-        else:
-            print(f"=> no checkpoint found at '{config.pretrain}'")
-            fusion_model = visual_prompt(config.network.sim_header, clip_state_dict, config.data.num_segments)
-    else:
-        fusion_model = visual_prompt(config.network.sim_header, clip_state_dict, config.data.num_segments)
-
-    transform_train = get_augmentation(True, config)
-    transform_val = get_augmentation(False, config)
-
-    if config.data.randaug.N > 0:
-        transform_train = randAugment(transform_train, config)
-
-    print('train transforms: {}'.format(transform_train.transforms))
-    print('val transforms: {}'.format(transform_val.transforms))
-
-    local_model_path = "./mamba_model"
-    model_text = MambaTextEncoder(local_model_path, output_dim=512)
-    model_image = ImageCLIP(model)
-
-    # 冻结视觉编码器参数
-    print("Freezing visual encoder parameters...")
-    for name, param in model.named_parameters():
-        # 冻结所有视觉编码器参数
-        if "visual" in name:
-            param.requires_grad = False
-    print("Visual encoder frozen.")
-
-    model_text = torch.nn.DataParallel(model_text).cuda()
-    model_image = torch.nn.DataParallel(model_image).cuda()
-    fusion_model = torch.nn.DataParallel(fusion_model).cuda()
-
-    # 打印可训练参数信息
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    fusion_params = sum(p.numel() for p in fusion_model.parameters() if p.requires_grad)
-    mamba_params = sum(p.numel() for p in model_text.parameters() if p.requires_grad)
-
-    print(f"Total trainable parameters in ViT: {trainable_params}")
-    print(f"Total trainable parameters in Fusion Model: {fusion_params}")
-    print(f"Total trainable parameters in Mamba: {mamba_params}")
-
-    train_data = Action_DATASETS(config.data.train_list, config.data.label_list, num_segments=config.data.num_segments,
-                                 image_tmpl=config.data.image_tmpl, random_shift=config.data.random_shift,
-                                 transform=transform_train)
-    train_loader = DataLoader(train_data, batch_size=config.data.batch_size, num_workers=config.data.workers,
-                              shuffle=True, pin_memory=False, drop_last=True)
-
-    val_data = Action_DATASETS(config.data.val_list, config.data.label_list, random_shift=False,
-                               num_segments=config.data.num_segments, image_tmpl=config.data.image_tmpl,
-                               transform=transform_val)
-    val_loader = DataLoader(val_data, batch_size=config.data.batch_size, num_workers=config.data.workers, shuffle=False,
-                            pin_memory=False, drop_last=True)
-
-    if device == "cpu":
-        model_text.float()
-        model_image.float()
-    else:
-        clip.model.convert_weights(model_image)
-
-    start_epoch = config.solver.start_epoch
-
-    classes, num_text_aug, text_dict = mamba_text_prompt_with_descriptions(train_data)
-
-    optimizer = _optimizer(config, model, fusion_model, model_text)
-    lr_scheduler = _lr_scheduler(config, optimizer)
-
-    best_prec1 = 0.0
-    if config.solver.evaluate:
-        prec1 = validate(start_epoch, val_loader, classes, device, model_image, fusion_model, config, model_text)
+    cfg = json.loads(Path(args.config).read_text(encoding="utf8"))
+    torch.manual_seed(cfg["seed"])
+    if cfg["encoder"] not in {"mamba", "clip77", "clip256"}:
+        parser.error("Unknown encoder")
+    if cfg["objective"] not in {"paired", "multi"}:
+        parser.error("Unknown objective")
+    texts = descriptions(cfg["labels"], cfg["field"])
+    if len(texts) != cfg["classes"]:
+        parser.error("Unexpected gallery size")
+    occupied = set()
+    splits = ["test"] if test else ["train", "val"]
+    samples = {s: records(cfg[s], cfg["root"], len(texts), occupied) for s in splits}
+    for split in ("train", "val", "test"):
+        if split not in splits and Path(cfg[split]).is_file():
+            records(cfg[split], cfg["root"], len(texts), occupied)
+    hashes = {s: hashlib.sha256(Path(cfg[s]).read_bytes()).hexdigest()
+              for s in ["labels", *splits]}
+    print("Manifest SHA256", hashes, "samples", {s: len(x) for s, x in samples.items()})
+    loaders = {s: DataLoader(Videos(samples[s], cfg),
+                             batch_size=cfg["batch"] if s == "train" else cfg.get("eval_batch", 8),
+                             shuffle=s == "train", num_workers=cfg["workers"],
+                             drop_last=False, pin_memory=torch.cuda.is_available())
+               for s in splits}
+    plan = cfg["stages"]
+    if not test:
+        names = [s for s, _ in plan]
+        if names not in (["align", "adapt"], ["joint"], ["align"], ["adapt"], ["transfer"]):
+            parser.error("Invalid stage sequence")
+        if any(n < 1 for _, n in plan):
+            parser.error("Epochs must be positive")
+        if bool(args.checkpoint) != (names[0] in {"transfer", "adapt"}):
+            parser.error("Supply --checkpoint only for transfer or standalone adapt")
+        out = Path(cfg["output"])
+        out.mkdir(parents=True, exist_ok=False)
+        (out / "run.json").write_text(json.dumps(dict(config=cfg, hashes=hashes,
+            checkpoint=args.checkpoint), indent=2), encoding="utf8")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    bank = encode_gallery(texts, cfg)
+    model = KDG(cfg)
+    if args.checkpoint:
+        saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        if any(saved["config"][k] != cfg[k] for k in ("rank", "encoder", "mamba", "max_tokens")):
+            parser.error("Checkpoint and encoder settings differ")
+        if not test and names[0] == "adapt" and saved["stage"] != "align":
+            parser.error("Standalone adaptation requires an alignment checkpoint")
+        state = saved["model"]
+        if not test and names[0] == "transfer" and cfg.get("reset_text", False):
+            state.update({"text."+k: v for k,v in model.text.state_dict().items()})
+        model.load_state_dict(state, strict=True)
+        del state, saved
+    model.to(device)
+    net = torch.nn.DataParallel(model) if torch.cuda.device_count() > 1 else model
+    if test:
+        print(json.dumps(evaluate(net, loaders["test"], bank, device)))
         return
-
-    for epoch in range(start_epoch, config.solver.epochs):
-        model_image.train()
-        model_text.train()
-        fusion_model.train()
-        for kkk, (images, list_id) in enumerate(tqdm(train_loader)):
-            optimizer.zero_grad()
-
-            images = images.view((-1, config.data.num_segments, 3) + images.size()[-2:])
-            b, t, c, h, w = images.size()
-
-            # 修复：处理 list_id 中的 tensor 元素
-            texts = []
-            for i in list_id:
-                # 将 tensor 转换为 Python 整数
-                idx = i.item() if torch.is_tensor(i) else int(i)
-                texts.append(text_dict[idx])
-
-            images = images.to(device).view(-1, c, h, w)
-
-            image_embedding = model_image(images)
-            image_embedding = image_embedding.view(b, t, -1)
-            image_embedding = fusion_model(image_embedding)
-
-            text_embedding = model_text(texts)
-            text_embedding = text_embedding.half()
-
-            if config.network.fix_text:
-                text_embedding.detach_()
-
-            logit_scale = model.logit_scale.exp()
-
-            logits_per_image = logit_scale * image_embedding @ text_embedding.t()
-            logits_per_text = logit_scale * text_embedding @ image_embedding.t()
-
-            # 修复：使用实际的logits维度创建ground truth，解决DataParallel维度不匹配问题
-            image_batch_size = logits_per_image.size(0)
-            text_batch_size = logits_per_text.size(0)
-
-            # 确保ground truth与logits维度匹配
-            if image_batch_size != text_batch_size:
-                # 当使用DataParallel时，取较小的batch size
-                actual_batch_size = min(image_batch_size, text_batch_size)
-                ground_truth = torch.arange(actual_batch_size, dtype=torch.long, device=device)
-
-                # 调整logits维度以匹配
-                if logits_per_image.size(0) > actual_batch_size:
-                    logits_per_image = logits_per_image[:actual_batch_size, :actual_batch_size]
-                if logits_per_text.size(0) > actual_batch_size:
-                    logits_per_text = logits_per_text[:actual_batch_size, :actual_batch_size]
-            else:
-                ground_truth = torch.arange(image_batch_size, dtype=torch.long, device=device)
-
-            total_loss = (F.cross_entropy(logits_per_image, ground_truth) +
-                          F.cross_entropy(logits_per_text, ground_truth)) / 2
-
-            # 使用新的打印格式，提供更详细的信息
-            print("epoch", epoch)
-            print({"train_total_loss": f"{total_loss.item():.5f}"})
-            current_lr = optimizer.param_groups[0]['lr']
-            print({"lr": f"{current_lr:.20f}"})
-
-            total_loss.backward()
-
-            if device == "cpu":
-                optimizer.step()
-            else:
-                convert_models_to_fp32(model)
-                optimizer.step()
-                clip.model.convert_weights(model)
-
-        # 🌟 修复：将学习率更新移到epoch循环的末尾
-        if config.solver.type != 'monitor':
-            lr_scheduler.step()
-
-        if epoch % config.logging.eval_freq == 0:
-            prec1 = validate(epoch, val_loader, classes, device, model_image, fusion_model, config, model_text)
-
-        is_best = prec1 > best_prec1
-        best_prec1 = max(prec1, best_prec1)
-        print('Testing: {}/{}'.format(prec1, best_prec1))
-        print('Saving:')
-        filename = f"{working_dir}/last_model.pt"
-
-        # 修复：传递 model_text 参数给保存函数
-        epoch_saving(epoch, model, fusion_model, optimizer, model_text, filename)
-        if is_best:
-            best_saving(working_dir, epoch, model, fusion_model, optimizer, model_text)
+    print("Visual LoRA parameters", model.adapter_size)
+    updates = 0
+    total = sum(n for _, n in plan) * len(loaders["train"])
+    for stage, epochs in plan:
+        model.stage(stage, cfg["train_temporal_stage2"])
+        params = [p for p in model.parameters() if p.requires_grad]
+        print(stage, "trainable parameters", sum(p.numel() for p in params))
+        opt = torch.optim.AdamW(params, lr=cfg["lr"], betas=(0.9, 0.98), weight_decay=0.2)
+        best = -1
+        path = out / (stage + ".pt")
+        for epoch in range(epochs):
+            net.train()
+            model.stage(stage, cfg["train_temporal_stage2"])
+            loss_sum = repeated = seen = 0
+            for video, labels in loaders["train"]:
+                lr = cfg["lr"] * 0.5 * (1 + math.cos(math.pi * updates / total))
+                for group in opt.param_groups:
+                    group["lr"] = lr
+                opt.zero_grad(set_to_none=True)
+                ids, mask = (x[labels] for x in bank)
+                # Scatter from host memory so GPU 0 need not hold all 64-frame clips.
+                v, t = net(video if isinstance(net, torch.nn.DataParallel) else video.to(device),
+                           ids.to(device), mask.to(device))
+                loss = objective(v, t, model.log_scale, labels.to(device),
+                                 cfg["objective"] == "multi")
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Non-finite objective")
+                loss.backward()
+                opt.step()
+                updates += 1
+                loss_sum += loss.item() * len(labels)
+                seen += len(labels)
+                repeated += int(labels.unique().numel() < len(labels))
+            metrics = evaluate(net, loaders["val"], bank, device)
+            row = dict(stage=stage, epoch=epoch+1, updates=updates, lr=lr,
+                       loss=loss_sum/seen, batches_with_repeats=repeated, **metrics)
+            print(json.dumps(row), flush=True)
+            with (out / "history.jsonl").open("a", encoding="utf8") as f:
+                print(json.dumps(row), file=f)
+            if metrics["top1"] > best:
+                best = metrics["top1"]
+                tmp = path.with_suffix(".tmp")
+                torch.save(dict(model=model.state_dict(), config=cfg,
+                                hashes=hashes, **row), tmp)
+                tmp.replace(path)
+        del opt
+        model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True)["model"])
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

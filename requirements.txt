@@ -1,0 +1,9 @@
+torch>=2.4,<3
+torchvision>=0.19
+transformers==4.48.3
+pillow>=9.1
+ftfy
+regex
+einops
+numpy
+tqdm

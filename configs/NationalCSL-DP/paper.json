@@ -1,0 +1,35 @@
+{
+  "seed": 1024,
+  "clip": "ViT-B/16",
+  "encoder": "mamba",
+  "mamba": "state-spaces/mamba-130m-hf",
+  "random_init": false,
+  "max_tokens": 512,
+  "rank": 16,
+  "frame_chunk": 32,
+  "train_temporal_stage2": false,
+  "objective": "paired",
+  "field": "description",
+  "pattern": "img_{:05d}.jpg",
+  "index_bias": 1,
+  "batch": 32,
+  "workers": 2,
+  "lr": 0.00008,
+  "stages": [
+    [
+      "align",
+      100
+    ],
+    [
+      "adapt",
+      100
+    ]
+  ],
+  "classes": 6707,
+  "root": "data/NationalCSL-DP",
+  "output": "runs/NationalCSL-DP",
+  "labels": "lists/NationalCSL-DP/labels.csv",
+  "train": "lists/NationalCSL-DP/train.txt",
+  "val": "lists/NationalCSL-DP/val.txt",
+  "test": "lists/NationalCSL-DP/test.txt"
+}
